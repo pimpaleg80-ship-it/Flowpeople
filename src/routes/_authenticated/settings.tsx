@@ -103,6 +103,7 @@ function SettingsPage() {
   const [driveConnecting, setDriveConnecting] = useState(false);
   const [driveBackingUp, setDriveBackingUp] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [deletingBackupId, setDeletingBackupId] = useState<string | null>(null);
 
   // Holiday Modal state
   const [holidayOpen, setHolidayOpen] = useState(false);
@@ -402,6 +403,48 @@ function SettingsPage() {
       toast.error(err.message || "Retry failed");
     } finally {
       setRetryingId(null);
+    }
+  }
+
+  // Delete Google Drive Backup Record
+  async function handleDeleteBackup(backupId: string, fileName: string) {
+    if (
+      !confirm(
+        `Delete backup record "${fileName}"? If linked to Google Drive, the file will also be removed from Drive.`,
+      )
+    ) {
+      return;
+    }
+    try {
+      setDeletingBackupId(backupId);
+      const res = await fetch(
+        `/api/integrations/google-drive/delete?backup_id=${encodeURIComponent(backupId)}`,
+        {
+          method: "DELETE",
+          headers: await getAuthHeaders(),
+          body: JSON.stringify({ backup_id: backupId }),
+        },
+      );
+      const data = await res.json();
+      if (!res.ok || !data?.success) {
+        throw new Error(data?.error || "Failed to delete backup record");
+      }
+
+      if (data.warning) {
+        toast.warning(`Deleted ${fileName} from history`, { description: data.warning });
+      } else {
+        toast.success(
+          data.drive_deleted
+            ? `Deleted ${fileName} from Google Drive and history`
+            : `Deleted ${fileName} from backup history`,
+        );
+      }
+      queryClient.invalidateQueries({ queryKey: ["google-drive-backups-history"] });
+      queryClient.invalidateQueries({ queryKey: ["google-drive-status"] });
+    } catch (err: any) {
+      toast.error(err.message || "Failed to delete backup record");
+    } finally {
+      setDeletingBackupId(null);
     }
   }
 
@@ -884,32 +927,49 @@ function SettingsPage() {
                               )}
                             </td>
                             <td className="px-3 py-2.5 text-right whitespace-nowrap">
-                              {item.drive_link && item.status === "success" && (
-                                <a
-                                  href={item.drive_link}
-                                  target="_blank"
-                                  rel="noreferrer"
-                                  className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
-                                >
-                                  Open in Drive <ExternalLink className="h-3 w-3" />
-                                </a>
-                              )}
-                              {item.status === "failed" && (
+                              <div className="inline-flex items-center justify-end gap-1.5">
+                                {item.drive_link && item.status === "success" && (
+                                  <a
+                                    href={item.drive_link}
+                                    target="_blank"
+                                    rel="noreferrer"
+                                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-primary hover:underline"
+                                  >
+                                    Open in Drive <ExternalLink className="h-3 w-3" />
+                                  </a>
+                                )}
+                                {item.status === "failed" && (
+                                  <Button
+                                    variant="ghost"
+                                    size="sm"
+                                    className="h-6 px-2 text-[10px] gap-1 text-primary"
+                                    onClick={() => handleRetryBackup(item.id)}
+                                    disabled={retryingId === item.id || deletingBackupId === item.id}
+                                  >
+                                    {retryingId === item.id ? (
+                                      <Loader2 className="h-3 w-3 animate-spin" />
+                                    ) : (
+                                      <RotateCcw className="h-3 w-3" />
+                                    )}
+                                    Retry
+                                  </Button>
+                                )}
                                 <Button
                                   variant="ghost"
-                                  size="sm"
-                                  className="h-6 px-2 text-[10px] gap-1 text-primary"
-                                  onClick={() => handleRetryBackup(item.id)}
-                                  disabled={retryingId === item.id}
+                                  size="icon"
+                                  aria-label={`Delete backup ${item.file_name}`}
+                                  title="Delete backup record"
+                                  className="h-7 w-7 text-destructive hover:text-destructive hover:bg-destructive/10"
+                                  onClick={() => handleDeleteBackup(item.id, item.file_name)}
+                                  disabled={deletingBackupId === item.id || retryingId === item.id}
                                 >
-                                  {retryingId === item.id ? (
-                                    <Loader2 className="h-3 w-3 animate-spin" />
+                                  {deletingBackupId === item.id ? (
+                                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
                                   ) : (
-                                    <RotateCcw className="h-3 w-3" />
+                                    <Trash2 className="h-3.5 w-3.5" />
                                   )}
-                                  Retry
                                 </Button>
-                              )}
+                              </div>
                             </td>
                           </tr>
                         ))}

@@ -149,7 +149,7 @@ async function authorizeDriveApiCaller(
   supabaseUrl: string,
   serviceRoleKey: string,
   options: { allowCron: boolean; requireAdmin: boolean },
-): Promise<{ ok: true } | { ok: false; status: number; error: string }> {
+): Promise<{ ok: true; userId?: string } | { ok: false; status: number; error: string }> {
   const cronSecret = getEnv("LOVABLE_CRON_SECRET", env, request);
   const authHeader = request.headers.get("authorization") || "";
   const headerCronSecret = request.headers.get("x-cron-secret") || "";
@@ -179,7 +179,7 @@ async function authorizeDriveApiCaller(
   }
 
   if (!options.requireAdmin) {
-    return { ok: true };
+    return { ok: true, userId };
   }
 
   const [{ data: emp }, { data: roleRow }, { data: memberRow }] = await Promise.all([
@@ -203,7 +203,7 @@ async function authorizeDriveApiCaller(
     return { ok: false, status: 403, error: "Forbidden: Administrator access required" };
   }
 
-  return { ok: true };
+  return { ok: true, userId };
 }
 
 export async function refreshAccessToken(
@@ -1185,4 +1185,174 @@ export async function handleGoogleDriveOAuthCallback(
     redirectUrl.searchParams.set("drive_error", encodeURIComponent(errorMsg));
     return Response.redirect(redirectUrl.toString(), 302);
   }
+}
+
+export async function handleGoogleDriveDeleteBackup(
+  request: Request,
+  env?: unknown,
+): Promise<Response> {
+  const jsonHeaders = {
+    "Content-Type": "application/json",
+    "Access-Control-Allow-Origin": "*",
+    "Access-Control-Allow-Methods": "DELETE, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+  };
+
+  if (request.method === "OPTIONS") {
+    return new Response(null, { status: 204, headers: jsonHeaders });
+  }
+
+  if (request.method !== "DELETE" && request.method !== "POST") {
+    return new Response(
+      JSON.stringify({ success: false, error: "Method not allowed" }),
+      { status: 405, headers: jsonHeaders },
+    );
+  }
+
+  const supabaseUrl =
+    getEnv("SUPABASE_URL", env, request) ||
+    getEnv("VITE_SUPABASE_URL", env, request) ||
+    "https://mnnecoyqofhrivxufhqm.supabase.co";
+  const serviceRoleKey =
+    getEnv("SUPABASE_SERVICE_ROLE_KEY", env, request) ||
+    getEnv("SUPABASE_SECRET_KEY", env, request) ||
+    "";
+
+  if (!serviceRoleKey) {
+    return new Response(
+      JSON.stringify({ success: false, error: "Missing server database credentials" }),
+      { status: 500, headers: jsonHeaders },
+    );
+  }
+
+  // Admin / Superadmin authentication check runs before any DB lookup.
+  const authCheck = await authorizeDriveApiCaller(
+    request,
+    env,
+    supabaseUrl,
+    serviceRoleKey,
+    { allowCron: false, requireAdmin: true },
+  );
+  if (!authCheck.ok) {
+    return new Response(JSON.stringify({ success: false, error: authCheck.error }), {
+      status: authCheck.status,
+      headers: jsonHeaders,
+    });
+  }
+
+  const url = new URL(request.url);
+  let backupId = url.searchParams.get("backup_id") || "";
+  if (!backupId) {
+    try {
+      const body = (await request.json()) as { backup_id?: string };
+      if (typeof body?.backup_id === "string") backupId = body.backup_id.trim();
+    } catch {
+      // Body may be empty on DELETE
+    }
+  }
+
+  if (!backupId) {
+    return new Response(
+      JSON.stringify({ success: false, error: "Missing required field: backup_id" }),
+      { status: 400, headers: jsonHeaders },
+    );
+  }
+
+  const supabase = createClient(supabaseUrl, serviceRoleKey);
+  const { data: record, error: lookupErr } = await supabase
+    .from("drive_backups")
+    .select("id, file_name, drive_file_id")
+    .eq("id", backupId)
+    .maybeSingle();
+
+  if (lookupErr) {
+    return new Response(JSON.stringify({ success: false, error: lookupErr.message }), {
+      status: 500,
+      headers: jsonHeaders,
+    });
+  }
+
+  if (!record) {
+    return new Response(JSON.stringify({ success: false, error: "Backup record not found" }), {
+      status: 404,
+      headers: jsonHeaders,
+    });
+  }
+
+  let driveDeleted = false;
+  let warning: string | undefined;
+
+  if (record.drive_file_id) {
+    const { data: connection } = await supabase
+      .from("drive_connection")
+      .select("refresh_token_encrypted")
+      .limit(1)
+      .maybeSingle();
+
+    if (connection?.refresh_token_encrypted) {
+      try {
+        const { clientId, clientSecret } = await getCredentials(env, request);
+        if (!clientId || !clientSecret) {
+          warning = "Missing Google OAuth credentials; removed local backup record only.";
+        } else {
+          const refreshToken = await decryptToken(
+            connection.refresh_token_encrypted,
+            serviceRoleKey,
+            env,
+          );
+          const accessToken = await refreshAccessToken(refreshToken, clientId, clientSecret);
+          const delRes = await fetch(
+            `https://www.googleapis.com/drive/v3/files/${encodeURIComponent(record.drive_file_id)}`,
+            {
+              method: "DELETE",
+              headers: { Authorization: `Bearer ${accessToken}` },
+            },
+          );
+          if (delRes.ok || delRes.status === 404) {
+            driveDeleted = true;
+          } else {
+            warning = `Google Drive returned ${delRes.status}; removed local backup record only.`;
+          }
+        }
+      } catch (err) {
+        warning = `${err instanceof Error ? err.message : "Google Drive cleanup failed"}; removed local backup record only.`;
+      }
+    } else {
+      warning = "Google Drive is not connected; removed backup record from database only.";
+    }
+  }
+
+  const { error: deleteErr } = await supabase.from("drive_backups").delete().eq("id", backupId);
+  if (deleteErr) {
+    return new Response(JSON.stringify({ success: false, error: deleteErr.message }), {
+      status: 500,
+      headers: jsonHeaders,
+    });
+  }
+
+  try {
+    await supabase.from("audit_logs").insert({
+      user_id: authCheck.userId ?? null,
+      action: "google_drive_backup_deleted",
+      details: {
+        backup_id: backupId,
+        file_name: record.file_name,
+        drive_file_id: record.drive_file_id,
+        drive_deleted: driveDeleted,
+      },
+    });
+  } catch {
+    // Best-effort audit logging should not block deletion response
+  }
+
+  return new Response(
+    JSON.stringify({
+      success: true,
+      deleted_id: backupId,
+      file_name: record.file_name,
+      drive_deleted: driveDeleted,
+      ...(warning ? { warning } : {}),
+    }),
+    { status: 200, headers: jsonHeaders },
+  );
 }

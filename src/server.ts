@@ -7,6 +7,7 @@ import {
   handleGoogleDriveOAuthCallback,
   handleGoogleDriveDailyBackup,
   handleGoogleDriveUpload,
+  handleGoogleDriveDeleteBackup,
 } from "./lib/server-google-drive";
 
 type ServerEntry = {
@@ -89,6 +90,13 @@ export default {
       url.pathname === "/api/google-drive/upload"
     ) {
       return await handleGoogleDriveUpload(request, resolvedEnv);
+    }
+
+    if (
+      url.pathname === "/api/integrations/google-drive/delete" ||
+      url.pathname === "/api/google-drive/delete"
+    ) {
+      return await handleGoogleDriveDeleteBackup(request, resolvedEnv);
     }
 
     if (url.pathname === "/api/location" || url.pathname === "/api/geo") {

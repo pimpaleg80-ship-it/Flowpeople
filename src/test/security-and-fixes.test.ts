@@ -3,6 +3,7 @@ import {
   encryptToken,
   generateAttendancePdfText,
   handleGoogleDriveDailyBackup,
+  handleGoogleDriveDeleteBackup,
   handleGoogleDriveUpload,
 } from "../lib/server-google-drive";
 
@@ -72,5 +73,22 @@ describe("Security & Google Drive Server Handlers", () => {
       const off = Number(m[1]);
       expect(pdf.slice(off, off + 7)).toBe(`${idx + 1} 0 obj`);
     });
+  });
+
+  it("rejects unauthenticated or invalid-method requests to Google Drive delete", async () => {
+    const unauthReq = new Request("https://app.example.com/api/integrations/google-drive/delete", {
+      method: "DELETE",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ backup_id: "bkp-1" }),
+    });
+    const unauthRes = await handleGoogleDriveDeleteBackup(unauthReq, testEnv);
+    expect(unauthRes.status).toBe(401);
+    expect(((await unauthRes.json()) as { success?: boolean }).success).toBe(false);
+
+    const getReq = new Request("https://app.example.com/api/integrations/google-drive/delete", {
+      method: "GET",
+    });
+    const getRes = await handleGoogleDriveDeleteBackup(getReq, testEnv);
+    expect(getRes.status).toBe(405);
   });
 });
